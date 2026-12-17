@@ -18,8 +18,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/timshannon/bolthold"
-	"go.etcd.io/bbolt"
 )
 
 // testToken is registered with the cache server in every test that needs to
@@ -57,15 +55,12 @@ func TestHandler(t *testing.T) {
 
 	defer func() {
 		t.Run("inpect db", func(t *testing.T) {
-			db, err := handler.openDB()
+			caches, err := handler.store.ListAll()
 			require.NoError(t, err)
-			defer db.Close()
-			require.NoError(t, db.Bolt().View(func(tx *bbolt.Tx) error {
-				return tx.Bucket([]byte("Cache")).ForEach(func(k, v []byte) error {
-					t.Logf("%s: %s", k, v)
-					return nil
-				})
-			}))
+			for _, c := range caches {
+				raw, _ := json.Marshal(c)
+				t.Logf("%d: %s", c.ID, raw)
+			}
 		})
 		t.Run("close", func(t *testing.T) {
 			require.NoError(t, handler.Close())
@@ -740,30 +735,23 @@ func TestHandler_gcCache(t *testing.T) {
 		},
 	}
 
-	db, err := handler.openDB()
-	require.NoError(t, err)
 	for _, c := range cases {
-		require.NoError(t, insertCache(db, c.Cache))
+		require.NoError(t, handler.store.Insert(c.Cache))
 	}
-	require.NoError(t, db.Close())
 
 	handler.gcAt = time.Time{} // ensure gcCache will not skip
 	handler.gcCache()
 
-	db, err = handler.openDB()
-	require.NoError(t, err)
 	for i, v := range cases {
 		t.Run(fmt.Sprintf("%d_%s", i, v.Cache.Key), func(t *testing.T) {
-			cache := &Cache{}
-			err = db.Get(v.Cache.ID, cache)
+			_, err := handler.store.Get(v.Cache.ID)
 			if v.Kept {
 				assert.NoError(t, err)
 			} else {
-				assert.ErrorIs(t, err, bolthold.ErrNotFound)
+				assert.ErrorIs(t, err, errCacheNotFound)
 			}
 		})
 	}
-	require.NoError(t, db.Close())
 }
 
 // TestHandler_RejectsMissingBearer covers the advisory's root cause:
@@ -1076,14 +1064,12 @@ func TestHandler_GC_PerRepoDedup(t *testing.T) {
 
 	// Seed one completed cache per repo directly via the DB, bypassing the
 	// HTTP round trip so we can precisely control UsedAt.
-	db, err := handler.openDB()
-	require.NoError(t, err)
 	now := time.Now().Unix()
 	stale := time.Now().Add(-keepOld - time.Minute).Unix()
 	a := &Cache{Repo: "owner/repoA", Key: key, Version: version, Complete: true, CreatedAt: stale, UsedAt: stale, Size: 1}
 	b := &Cache{Repo: "owner/repoB", Key: key, Version: version, Complete: true, CreatedAt: now, UsedAt: now, Size: 1}
-	require.NoError(t, insertCache(db, a))
-	require.NoError(t, insertCache(db, b))
+	require.NoError(t, handler.store.Insert(a))
+	require.NoError(t, handler.store.Insert(b))
 	// Write the backing blobs so the dedup deletion has something to remove.
 	require.NoError(t, handler.storage.Write(a.ID, 0, strings.NewReader("a")))
 	_, err = handler.storage.Commit(a.ID, 1)
@@ -1091,21 +1077,19 @@ func TestHandler_GC_PerRepoDedup(t *testing.T) {
 	require.NoError(t, handler.storage.Write(b.ID, 0, strings.NewReader("b")))
 	_, err = handler.storage.Commit(b.ID, 1)
 	require.NoError(t, err)
-	require.NoError(t, db.Close())
 
 	// Force GC to run regardless of the cooldown.
 	handler.gcAt = time.Time{}
 	handler.gcCache()
 
-	db, err = handler.openDB()
+	all, err := handler.store.ListAll()
 	require.NoError(t, err)
-	defer db.Close()
-	var after []Cache
-	require.NoError(t, db.Find(&after, bolthold.Where("Key").Eq(key).And("Version").Eq(version)))
 
 	repos := make(map[string]bool)
-	for _, c := range after {
-		repos[c.Repo] = true
+	for _, c := range all {
+		if c.Key == key && c.Version == version {
+			repos[c.Repo] = true
+		}
 	}
 	assert.True(t, repos["owner/repoA"], "repoA's cache must survive dedup against repoB")
 	assert.True(t, repos["owner/repoB"], "repoB's cache must survive dedup against repoA")
