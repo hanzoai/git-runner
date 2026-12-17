@@ -21,7 +21,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"github.com/valyala/fasthttp"
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 )
 
 // Forge is a live handle to one forge. Every operation is a zip.Call addressed

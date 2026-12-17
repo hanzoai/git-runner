@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/luxfi/zapdb"
+	"lux.network/zapdb"
 )
 
 const (
