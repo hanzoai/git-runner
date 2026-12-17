@@ -52,7 +52,14 @@ them carries an `/api` segment.
   it. `register` is the one operation without one, and it doubles as the
   reachability check — there is no ping.
 - A refusal arrives as the `*zip.HTTPError` the forge returned, status intact,
-  so a caller branches on a value.
+  so a caller branches on a value. A transport failure arrives as text (zip
+  formats it), so the client's `wire` keeps each op's last transport error as
+  fasthttp gave it, and `unsent` reads from its type (`*net.DNSError`, a dial
+  `*net.OpError`, `fasthttp.ErrDialTimeout`) whether the request ever left the
+  host. `Declare` is sent again while it never did — six tries, 2 to 10 s apart —
+  because a daemon that fails to declare exits and a pod's network may not answer
+  at its first moment; any answer, and any failure after the request was sent,
+  returns at once.
 - `client.take` copies every string and `[]byte` out of a reply. **This is not
   belt-and-braces.** ZAP reads text zero-copy (`zap.Object.Text` is an
   `unsafe.String` over the message) and `zip.Call` returns the response to
