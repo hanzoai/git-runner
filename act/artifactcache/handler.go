@@ -19,7 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,8 +30,6 @@ import (
 
 	"github.com/julienschmidt/httprouter"
 	"github.com/sirupsen/logrus"
-	"github.com/timshannon/bolthold"
-	"go.etcd.io/bbolt"
 )
 
 const (
@@ -75,6 +73,11 @@ type Handler struct {
 
 	gcing atomic.Bool
 	gcAt  time.Time
+	gcWg  sync.WaitGroup
+
+	storeMu sync.RWMutex
+	store   *cacheStore
+	closed  bool
 
 	outboundIP string
 
@@ -166,6 +169,12 @@ func StartHandler(dir, outboundIP string, port uint16, internalSecret string, lo
 
 	h.router = router
 
+	store, err := openCacheStore(dir)
+	if err != nil {
+		return nil, err
+	}
+	h.store = store
+
 	h.gcCache()
 
 	// Listen on all interfaces. Binding to outboundIP only would give no real
@@ -175,6 +184,8 @@ func StartHandler(dir, outboundIP string, port uint16, internalSecret string, lo
 	// by the bearer middleware and per-repo scoping, not by reachability.
 	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 	if err != nil {
+		_ = h.store.Close()
+		h.store = nil
 		return nil, err
 	}
 	server := &http.Server{
@@ -306,19 +317,19 @@ func (h *Handler) Close() error {
 		}
 		h.listener = nil
 	}
-	return retErr
-}
+	h.gcWg.Wait()
 
-func (h *Handler) openDB() (*bolthold.Store, error) {
-	return bolthold.Open(filepath.Join(h.dir, "bolt.db"), 0o644, &bolthold.Options{
-		Encoder: json.Marshal,
-		Decoder: json.Unmarshal,
-		Options: &bbolt.Options{
-			Timeout:      5 * time.Second,
-			NoGrowSync:   bbolt.DefaultOptions.NoGrowSync,
-			FreelistType: bbolt.DefaultOptions.FreelistType,
-		},
-	})
+	h.storeMu.Lock()
+	h.closed = true
+	if h.store != nil {
+		if err := h.store.Close(); err != nil && retErr == nil {
+			retErr = err
+		}
+		h.store = nil
+	}
+	h.storeMu.Unlock()
+
+	return retErr
 }
 
 // GET /_apis/artifactcache/cache
@@ -331,31 +342,35 @@ func (h *Handler) find(w http.ResponseWriter, r *http.Request, _ httprouter.Para
 	}
 	version := r.URL.Query().Get("version")
 
-	db, err := h.openDB()
-	if err != nil {
-		h.responseJSON(w, r, 500, err)
+	h.storeMu.RLock()
+	if h.closed || h.store == nil {
+		h.storeMu.RUnlock()
+		h.responseJSON(w, r, 500, errors.New("cache store closed"))
 		return
 	}
-	defer db.Close()
-
-	cache, err := findCache(db, cred.Repo, keys, version)
+	cache, err := findCache(h.store, cred.Repo, keys, version)
 	if err != nil {
+		h.storeMu.RUnlock()
 		h.responseJSON(w, r, 500, err)
 		return
 	}
 	if cache == nil {
+		h.storeMu.RUnlock()
 		h.responseJSON(w, r, 204)
 		return
 	}
 
 	if ok, err := h.storage.Exist(cache.ID); err != nil {
+		h.storeMu.RUnlock()
 		h.responseJSON(w, r, 500, err)
 		return
 	} else if !ok {
-		_ = db.Delete(cache.ID, cache)
+		_ = h.store.Delete(cache.ID)
+		h.storeMu.RUnlock()
 		h.responseJSON(w, r, 204)
 		return
 	}
+	h.storeMu.RUnlock()
 	h.responseJSON(w, r, 200, map[string]any{
 		"result":          "hit",
 		"archiveLocation": h.signedArtifactURL(cache.ID, time.Now().Add(artifactURLTTL)),
@@ -376,17 +391,19 @@ func (h *Handler) reserve(w http.ResponseWriter, r *http.Request, _ httprouter.P
 
 	cache := api.ToCache()
 	cache.Repo = cred.Repo
-	db, err := h.openDB()
-	if err != nil {
-		h.responseJSON(w, r, 500, err)
-		return
-	}
-	defer db.Close()
-
 	now := time.Now().Unix()
 	cache.CreatedAt = now
 	cache.UsedAt = now
-	if err := insertCache(db, cache); err != nil {
+
+	h.storeMu.RLock()
+	if h.closed || h.store == nil {
+		h.storeMu.RUnlock()
+		h.responseJSON(w, r, 500, errors.New("cache store closed"))
+		return
+	}
+	err := h.store.Insert(cache)
+	h.storeMu.RUnlock()
+	if err != nil {
 		h.responseJSON(w, r, 500, err)
 		return
 	}
@@ -403,16 +420,21 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, params httprout
 		h.responseJSON(w, r, 400, err)
 		return
 	}
-
-	cache := &Cache{}
-	db, err := h.openDB()
-	if err != nil {
-		h.responseJSON(w, r, 500, err)
+	if id < 0 {
+		h.responseJSON(w, r, 400, fmt.Errorf("cache %d: not reserved", id))
 		return
 	}
-	defer db.Close()
-	if err := db.Get(id, cache); err != nil {
-		if errors.Is(err, bolthold.ErrNotFound) {
+
+	h.storeMu.RLock()
+	if h.closed || h.store == nil {
+		h.storeMu.RUnlock()
+		h.responseJSON(w, r, 500, errors.New("cache store closed"))
+		return
+	}
+	cache, err := h.store.Get(uint64(id))
+	h.storeMu.RUnlock()
+	if err != nil {
+		if errors.Is(err, errCacheNotFound) {
 			h.responseJSON(w, r, 400, fmt.Errorf("cache %d: not reserved", id))
 			return
 		}
@@ -429,7 +451,6 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, params httprout
 		h.responseJSON(w, r, 400, fmt.Errorf("cache %v %q: already complete", cache.ID, cache.Key))
 		return
 	}
-	db.Close()
 	start, _, err := parseContentRange(r.Header.Get("Content-Range"))
 	if err != nil {
 		h.responseJSON(w, r, 400, err)
@@ -450,16 +471,21 @@ func (h *Handler) commit(w http.ResponseWriter, r *http.Request, params httprout
 		h.responseJSON(w, r, 400, err)
 		return
 	}
-
-	cache := &Cache{}
-	db, err := h.openDB()
-	if err != nil {
-		h.responseJSON(w, r, 500, err)
+	if id < 0 {
+		h.responseJSON(w, r, 400, fmt.Errorf("cache %d: not reserved", id))
 		return
 	}
-	defer db.Close()
-	if err := db.Get(id, cache); err != nil {
-		if errors.Is(err, bolthold.ErrNotFound) {
+
+	h.storeMu.RLock()
+	if h.closed || h.store == nil {
+		h.storeMu.RUnlock()
+		h.responseJSON(w, r, 500, errors.New("cache store closed"))
+		return
+	}
+	cache, err := h.store.Get(uint64(id))
+	h.storeMu.RUnlock()
+	if err != nil {
+		if errors.Is(err, errCacheNotFound) {
 			h.responseJSON(w, r, 400, fmt.Errorf("cache %d: not reserved", id))
 			return
 		}
@@ -477,8 +503,6 @@ func (h *Handler) commit(w http.ResponseWriter, r *http.Request, params httprout
 		return
 	}
 
-	db.Close()
-
 	size, err := h.storage.Commit(cache.ID, cache.Size)
 	if err != nil {
 		h.responseJSON(w, r, 500, err)
@@ -486,16 +510,17 @@ func (h *Handler) commit(w http.ResponseWriter, r *http.Request, params httprout
 	}
 	// write real size back to cache, it may be different from the current value when the request doesn't specify it.
 	cache.Size = size
+	cache.Complete = true
 
-	db, err = h.openDB()
-	if err != nil {
-		h.responseJSON(w, r, 500, err)
+	h.storeMu.RLock()
+	if h.closed || h.store == nil {
+		h.storeMu.RUnlock()
+		h.responseJSON(w, r, 500, errors.New("cache store closed"))
 		return
 	}
-	defer db.Close()
-
-	cache.Complete = true
-	if err := db.Update(cache.ID, cache); err != nil {
+	err = h.store.Update(cache)
+	h.storeMu.RUnlock()
+	if err != nil {
 		h.responseJSON(w, r, 500, err)
 		return
 	}
@@ -544,7 +569,7 @@ func (h *Handler) bearerAuth(handler httprouter.Handle) httprouter.Handle {
 		}
 		ctx := context.WithValue(r.Context(), credKey{}, cred)
 		handler(w, r.WithContext(ctx), params)
-		go h.gcCache()
+		h.triggerGC()
 	}
 }
 
@@ -577,7 +602,7 @@ func (h *Handler) signedURLAuth(handler httprouter.Handle) httprouter.Handle {
 			return
 		}
 		handler(w, r, params)
-		go h.gcCache()
+		h.triggerGC()
 	}
 }
 
@@ -670,66 +695,29 @@ func (h *Handler) signedArtifactURL(cacheID uint64, exp time.Time) string {
 	return fmt.Sprintf("%s%s/artifacts/%d?%s", h.ExternalURL(), apiPath, cacheID, q.Encode())
 }
 
-// if not found, return (nil, nil) instead of an error.
-func findCache(db *bolthold.Store, repo string, keys []string, version string) (*Cache, error) {
-	cache := &Cache{}
-	for _, prefix := range keys {
-		// if a key in the list matches exactly, don't return partial matches
-		if err := db.FindOne(cache,
-			bolthold.Where("Repo").Eq(repo).
-				And("Key").Eq(prefix).
-				And("Version").Eq(version).
-				And("Complete").Eq(true).
-				SortBy("CreatedAt").Reverse()); err == nil || !errors.Is(err, bolthold.ErrNotFound) {
-			if err != nil {
-				return nil, fmt.Errorf("find cache: %w", err)
-			}
-			return cache, nil
-		}
-		prefixPattern := "^" + regexp.QuoteMeta(prefix)
-		re, err := regexp.Compile(prefixPattern)
-		if err != nil {
-			continue
-		}
-		if err := db.FindOne(cache,
-			bolthold.Where("Repo").Eq(repo).
-				And("Key").RegExp(re).
-				And("Version").Eq(version).
-				And("Complete").Eq(true).
-				SortBy("CreatedAt").Reverse()); err != nil {
-			if errors.Is(err, bolthold.ErrNotFound) {
-				continue
-			}
-			return nil, fmt.Errorf("find cache: %w", err)
-		}
-		return cache, nil
-	}
-	return nil, nil //nolint:nilnil // pre-existing issue from nektos/act
-}
-
-func insertCache(db *bolthold.Store, cache *Cache) error {
-	if err := db.Insert(bolthold.NextSequence(), cache); err != nil {
-		return fmt.Errorf("insert cache: %w", err)
-	}
-	// write back id to db
-	if err := db.Update(cache.ID, cache); err != nil {
-		return fmt.Errorf("write back id to db: %w", err)
-	}
-	return nil
+func (h *Handler) triggerGC() {
+	h.gcWg.Add(1)
+	go func() {
+		defer h.gcWg.Done()
+		h.gcCache()
+	}()
 }
 
 func (h *Handler) useCache(id int64) {
-	db, err := h.openDB()
+	if id < 0 {
+		return
+	}
+	h.storeMu.RLock()
+	defer h.storeMu.RUnlock()
+	if h.closed || h.store == nil {
+		return
+	}
+	cache, err := h.store.Get(uint64(id))
 	if err != nil {
 		return
 	}
-	defer db.Close()
-	cache := &Cache{}
-	if err := db.Get(id, cache); err != nil {
-		return
-	}
 	cache.UsedAt = time.Now().Unix()
-	_ = db.Update(cache.ID, cache)
+	_ = h.store.Update(cache)
 }
 
 const (
@@ -755,61 +743,50 @@ func (h *Handler) gcCache() {
 	h.gcAt = time.Now()
 	h.logger.Debugf("gc: %v", h.gcAt.String())
 
-	db, err := h.openDB()
-	if err != nil {
+	h.storeMu.RLock()
+	defer h.storeMu.RUnlock()
+	if h.closed || h.store == nil {
 		return
 	}
-	defer db.Close()
+
+	all, err := h.store.ListAll()
+	if err != nil {
+		h.logger.Warnf("find caches: %v", err)
+		return
+	}
+
+	deleted := make(map[uint64]bool)
+	deleteCache := func(cache *Cache) {
+		h.storage.Remove(cache.ID)
+		if err := h.store.Delete(cache.ID); err != nil {
+			h.logger.Warnf("delete cache: %v", err)
+			return
+		}
+		deleted[cache.ID] = true
+		h.logger.Infof("deleted cache: %+v", cache)
+	}
 
 	// Remove the caches which are not completed for a while, they are most likely to be broken.
-	var caches []*Cache
-	if err := db.Find(&caches, bolthold.
-		Where("UsedAt").Lt(time.Now().Add(-keepTemp).Unix()).
-		And("Complete").Eq(false),
-	); err != nil {
-		h.logger.Warnf("find caches: %v", err)
-	} else {
-		for _, cache := range caches {
-			h.storage.Remove(cache.ID)
-			if err := db.Delete(cache.ID, cache); err != nil {
-				h.logger.Warnf("delete cache: %v", err)
-				continue
-			}
-			h.logger.Infof("deleted cache: %+v", cache)
+	tempCutoff := time.Now().Add(-keepTemp).Unix()
+	for _, cache := range all {
+		if !cache.Complete && cache.UsedAt < tempCutoff {
+			deleteCache(cache)
 		}
 	}
 
 	// Remove the old caches which have not been used recently.
-	caches = caches[:0]
-	if err := db.Find(&caches, bolthold.
-		Where("UsedAt").Lt(time.Now().Add(-keepUnused).Unix()),
-	); err != nil {
-		h.logger.Warnf("find caches: %v", err)
-	} else {
-		for _, cache := range caches {
-			h.storage.Remove(cache.ID)
-			if err := db.Delete(cache.ID, cache); err != nil {
-				h.logger.Warnf("delete cache: %v", err)
-				continue
-			}
-			h.logger.Infof("deleted cache: %+v", cache)
+	unusedCutoff := time.Now().Add(-keepUnused).Unix()
+	for _, cache := range all {
+		if !deleted[cache.ID] && cache.UsedAt < unusedCutoff {
+			deleteCache(cache)
 		}
 	}
 
 	// Remove the old caches which are too old.
-	caches = caches[:0]
-	if err := db.Find(&caches, bolthold.
-		Where("CreatedAt").Lt(time.Now().Add(-keepUsed).Unix()),
-	); err != nil {
-		h.logger.Warnf("find caches: %v", err)
-	} else {
-		for _, cache := range caches {
-			h.storage.Remove(cache.ID)
-			if err := db.Delete(cache.ID, cache); err != nil {
-				h.logger.Warnf("delete cache: %v", err)
-				continue
-			}
-			h.logger.Infof("deleted cache: %+v", cache)
+	usedCutoff := time.Now().Add(-keepUsed).Unix()
+	for _, cache := range all {
+		if !deleted[cache.ID] && cache.CreatedAt < usedCutoff {
+			deleteCache(cache)
 		}
 	}
 
@@ -819,33 +796,35 @@ func (h *Handler) gcCache() {
 	// otherwise per-repo scoping holds for reads but one repo can age
 	// another out after keepOld.
 	// Also keep the olds which have been used recently for a while in case of the cache is still in use.
-	if results, err := db.FindAggregate(
-		&Cache{},
-		bolthold.Where("Complete").Eq(true),
-		"Repo", "Key", "Version",
-	); err != nil {
-		h.logger.Warnf("find aggregate caches: %v", err)
-	} else {
-		for _, result := range results {
-			if result.Count() <= 1 {
+	type groupKey struct {
+		repo    string
+		key     string
+		version string
+	}
+	groups := make(map[groupKey][]*Cache)
+	for _, cache := range all {
+		if !deleted[cache.ID] && cache.Complete {
+			gk := groupKey{repo: cache.Repo, key: cache.Key, version: cache.Version}
+			groups[gk] = append(groups[gk], cache)
+		}
+	}
+	for _, group := range groups {
+		if len(group) <= 1 {
+			continue
+		}
+		sort.Slice(group, func(i, j int) bool {
+			if group[i].CreatedAt != group[j].CreatedAt {
+				return group[i].CreatedAt < group[j].CreatedAt
+			}
+			return group[i].ID < group[j].ID
+		})
+		for _, cache := range group[:len(group)-1] {
+			if time.Since(time.Unix(cache.UsedAt, 0)) < keepOld {
+				// Keep it since it has been used recently, even if it's old.
+				// Or it could break downloading in process.
 				continue
 			}
-			result.Sort("CreatedAt")
-			caches = caches[:0]
-			result.Reduction(&caches)
-			for _, cache := range caches[:len(caches)-1] {
-				if time.Since(time.Unix(cache.UsedAt, 0)) < keepOld {
-					// Keep it since it has been used recently, even if it's old.
-					// Or it could break downloading in process.
-					continue
-				}
-				h.storage.Remove(cache.ID)
-				if err := db.Delete(cache.ID, cache); err != nil {
-					h.logger.Warnf("delete cache: %v", err)
-					continue
-				}
-				h.logger.Infof("deleted cache: %+v", cache)
-			}
+			deleteCache(cache)
 		}
 	}
 }
