@@ -70,10 +70,10 @@ func runRegister(ctx context.Context, regArgs *registerArgs, configFile *string)
 type registerArgs struct {
 	NoInteractive bool
 	InstanceAddr  string
-	Token         string
 	RunnerName    string
 	Labels        string
 	Ephemeral     bool
+	Owner         string
 }
 
 type registerStage int8
@@ -82,7 +82,6 @@ const (
 	StageUnknown              registerStage = -1
 	StageOverwriteLocalConfig registerStage = iota + 1
 	StageInputInstance
-	StageInputToken
 	StageInputRunnerName
 	StageInputLabels
 	StageWaitingForRegistration
@@ -97,18 +96,15 @@ var defaultLabels = []string{
 
 type registerInputs struct {
 	InstanceAddr string
-	Token        string
 	RunnerName   string
 	Labels       []string
 	Ephemeral    bool
+	Owner        string
 }
 
 func (r *registerInputs) validate() error {
 	if r.InstanceAddr == "" {
 		return errors.New("instance address is empty")
-	}
-	if r.Token == "" {
-		return errors.New("token is empty")
 	}
 	if len(r.Labels) > 0 {
 		return validateLabels(r.Labels)
@@ -129,8 +125,6 @@ func (r *registerInputs) stageValue(stage registerStage) string {
 	switch stage {
 	case StageInputInstance:
 		return r.InstanceAddr
-	case StageInputToken:
-		return r.Token
 	case StageInputRunnerName:
 		return r.RunnerName
 	case StageInputLabels:
@@ -142,9 +136,9 @@ func (r *registerInputs) stageValue(stage registerStage) string {
 }
 
 func (r *registerInputs) assignToNext(stage registerStage, value string, cfg *config.Config) registerStage {
-	// must set instance address and token.
+	// must set instance address.
 	// if empty, keep current stage.
-	if stage == StageInputInstance || stage == StageInputToken {
+	if stage == StageInputInstance {
 		if value == "" {
 			return stage
 		}
@@ -163,9 +157,6 @@ func (r *registerInputs) assignToNext(stage registerStage, value string, cfg *co
 		return StageExit
 	case StageInputInstance:
 		r.InstanceAddr = value
-		return StageInputToken
-	case StageInputToken:
-		r.Token = value
 		return StageInputRunnerName
 	case StageInputRunnerName:
 		r.RunnerName = value
@@ -206,9 +197,9 @@ func (r *registerInputs) assignToNext(stage registerStage, value string, cfg *co
 func initInputs(regArgs *registerArgs) *registerInputs {
 	inputs := &registerInputs{
 		InstanceAddr: regArgs.InstanceAddr,
-		Token:        regArgs.Token,
 		RunnerName:   regArgs.RunnerName,
 		Ephemeral:    regArgs.Ephemeral,
+		Owner:        regArgs.Owner,
 	}
 	regArgs.Labels = strings.TrimSpace(regArgs.Labels)
 	// command line flag.
@@ -271,8 +262,6 @@ func printStageHelp(stage registerStage) {
 		log.Infoln("Runner is already registered, overwrite local config? [y/N]")
 	case StageInputInstance:
 		log.Infoln("Enter the Hanzo Git instance URL (for example, https://gitea.com/):")
-	case StageInputToken:
-		log.Infoln("Enter the runner token:")
 	case StageInputRunnerName:
 		hostname, _ := os.Hostname()
 		log.Infof("Enter the runner name (if set empty, use hostname: %s):\n", hostname)
@@ -316,15 +305,25 @@ func registerNoInteractive(ctx context.Context, configFile string, regArgs *regi
 }
 
 func doRegister(ctx context.Context, cfg *config.Config, inputs *registerInputs) error {
-	// No credential yet: minting one is what Register is for.
-	cli, err := client.New(inputs.InstanceAddr, forge.Credential{}, cfg.Runner.Insecure, cfg.Runner.FetchTimeout)
+	// The runner is its owner's, with the runner credential IAM issued to that owner: the
+	// forge keeps no secret of its own for it, and this file holds none.
+	account, err := client.TokensFromEnv()
+	if err != nil {
+		return err
+	}
+	// A runner that registers again under its name is the same runner only when it presents the
+	// handle the forge gave it: the name alone is not one.
+	var uuid string
+	if held, err := config.LoadRegistration(cfg.Runner.File); err == nil && held.Name == inputs.RunnerName {
+		uuid = held.UUID
+	}
+	cli, err := client.New(inputs.InstanceAddr, uuid, account, cfg.Runner.Insecure, cfg.Runner.FetchTimeout)
 	if err != nil {
 		return err
 	}
 
 	reg := &config.Registration{
 		Name:      inputs.RunnerName,
-		Token:     inputs.Token,
 		Address:   inputs.InstanceAddr,
 		Labels:    inputs.Labels,
 		Ephemeral: inputs.Ephemeral,
@@ -340,10 +339,10 @@ func doRegister(ctx context.Context, cfg *config.Config, inputs *registerInputs)
 	// forge is there first.
 	out, err := cli.Register(ctx, &forge.RegisterIn{
 		Name:      reg.Name,
-		Token:     reg.Token,
 		Version:   ver.Version(),
 		Labels:    ls,
 		Ephemeral: reg.Ephemeral,
+		Owner:     inputs.Owner,
 	})
 	if err != nil {
 		log.WithError(err).Error("poller: cannot register new runner")
@@ -353,7 +352,6 @@ func doRegister(ctx context.Context, cfg *config.Config, inputs *registerInputs)
 	reg.ID = out.Runner.ID
 	reg.UUID = out.Runner.UUID
 	reg.Name = out.Runner.Name
-	reg.Token = out.Runner.Token
 
 	if inputs.Ephemeral != out.Runner.Ephemeral {
 		// TODO we cannot remove the configuration via runner api, if we return an error here we just fill the database

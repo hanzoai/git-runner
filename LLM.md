@@ -6,8 +6,8 @@ The agent that executes Actions jobs for `git.hanzo.ai`. A fork of Gitea's
 
 ## Shape
 
-- `main.go` → `internal/app/cmd` — two commands that matter: `register` (trade a
-  registration token for an identity, write `.runner`) and `daemon` (declare,
+- `main.go` → `internal/app/cmd` — two commands that matter: `register` (as the
+  owner's Hanzo IAM runner credential, make this runner, write `.runner`, which holds no secret) and `daemon` (declare,
   then poll).
 - `internal/app/poll` — one poller; asks for work, hands each task to
   `internal/app/run`, bounded by `runner.capacity`.
@@ -99,10 +99,42 @@ them carries an `/api` segment.
   lands in both repos or in neither, and a rollout takes the forge first and the
   runners second. In the gap a runner's operations fail, the poller backs off,
   and jobs queue on the forge until the fleet catches up.
-- `.runner` is unchanged by any of this. Not one of its fields came from the old
-  wire, and the two that matter — `uuid` and `token` — are exactly the
-  credential the new one sends, so a registration made before the cutover keeps
-  working after it.
+- `.runner` holds `uuid` and no secret. A `.runner` written before the forge went
+  to IAM-only carries a `token` nothing reads and a `uuid` of a row the forge no
+  longer serves: delete it and register again with the owner's credential.
+- The credential of every call is `Authorization: Bearer <the owner's access token>`: the
+  token IAM's runner-credential exchange marked (`hanzo_runner`, for the forge's own client,
+  scope `runner`) and that the broker exchanges from the runner credential IAM issued to that
+  owner (`HANZO_IAM_ASSERTION`, a file, RFC 7523), kept until a minute before it expires
+  (`client.Account`). A token that only asked for the scope is no runner's: the forge reads the
+  marker, not the scope. A runner is its owner's, a person's or an organization's
+  (`register --owner`), serves that owner's repositories only and bills to that owner; no shared
+  or `admin`-organization account is a runner. A step of a job runs as the runner and can read
+  whatever the runner's process holds, so the runner holds no credential, in a pod or on a host:
+  `git-runner broker` (`internal/pkg/broker`) does, and presents the owner's token on each call.
+  A pod's broker is the pod's other container; it admits the five operations of the runner
+  protocol, one registration (forced ephemeral and for the job in `HANZO_RUNNER_JOB`, whatever
+  the caller sends) and every other operation only with the handle that registration returned.
+  A host's (`broker --host`) is a process of its own under a user of its own, the only one that
+  reads the credential file; it holds one runner, the host's, as it is: for `GIT_RUNNER_OWNER`,
+  under the name `GIT_RUNNER_NAME` (the host's name when unset), with the labels of
+  `GIT_RUNNER_LABELS` on every registration and declaration, one registration and no handle but
+  that one. The handle is kept in `HANZO_RUNNER_BROKER_STATE` (required; a file in a directory of
+  the broker user's alone, made at start), so a restarted broker still refuses a registration; with
+  the file empty it takes the first handle the forge accepts as the host's. The file and its
+  directory must be owned by the broker's user, plain (a link is refused), with no write for group
+  or other, or the broker does not start; the file is written through a new temporary file
+  (`O_EXCL|O_NOFOLLOW`) and renamed. The name is forced like the owner and the labels, so a step
+  cannot register a runner of a name of its own. The forge hands no runner to a registration that
+  names it without presenting its handle (`x-runner-uuid`), and a host's broker forwards none on a
+  registration (the header is dropped): a name the forge already holds is a 409 through a host's
+  broker, so a host whose runner is to be made again has it deleted at the forge first. The steps run as the runner's user, so they can ask the broker what the runner can and no
+  more: they take the jobs the host's labels select and make no runner of their own.
+  The runner reaches either with `HANZO_RUNNER_BROKER` (`client.TokensFromEnv`, `client.New`
+  dials it), the daemon refuses to start without it, and it still tells jobs the forge's own
+  address. The forge accepts the credential on the runner protocol only, and offers a fork pull
+  request's job to an ephemeral runner only. The runner credential's life is one job's: IAM
+  mints it per job with an expiry no later than the job's deadline.
 
 ## Artifacts belong to the JavaScript, not to us
 

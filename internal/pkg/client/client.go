@@ -17,8 +17,8 @@ import (
 // A Client is the five operations, plus where the forge is — a job's steps are
 // told that, and it is not derivable from anything else they hold.
 type Client interface {
-	// Register trades a registration token for a runner identity. It is the one
-	// operation with no credential: a runner has none until this answers.
+	// Register makes the runner of the owner that calls, or finds the one
+	// it already made under this name.
 	Register(ctx context.Context, in *forge.RegisterIn) (*forge.RegisterOut, error)
 	// Declare republishes what this runner can do, and reports what the forge
 	// understands.

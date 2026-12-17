@@ -36,9 +36,9 @@ func Execute(ctx context.Context) {
 	}
 	registerCmd.Flags().BoolVar(&regArgs.NoInteractive, "no-interactive", false, "Disable interactive mode")
 	registerCmd.Flags().StringVar(&regArgs.InstanceAddr, "instance", "", "Hanzo Git instance address")
-	registerCmd.Flags().StringVar(&regArgs.Token, "token", "", "Runner token")
 	registerCmd.Flags().StringVar(&regArgs.RunnerName, "name", "", "Runner name")
 	registerCmd.Flags().StringVar(&regArgs.Labels, "labels", "", "Runner tags, comma separated")
+	registerCmd.Flags().StringVar(&regArgs.Owner, "owner", "", "The organization the runner is for, by its name on the forge; the credential's own person when unset")
 	registerCmd.Flags().BoolVar(&regArgs.Ephemeral, "ephemeral", false, "Configure the runner to be ephemeral and only ever be able to pick a single job (stricter than --once)")
 	rootCmd.AddCommand(registerCmd)
 
@@ -52,6 +52,17 @@ func Execute(ctx context.Context) {
 	}
 	daemonCmd.Flags().BoolVar(&daemArgs.Once, "once", false, "Run one job then exit")
 	rootCmd.AddCommand(daemonCmd)
+
+	// ./git-runner broker
+	var brokerArgs brokerArgs
+	brokerCmd := &cobra.Command{
+		Use:   "broker",
+		Short: "Hold an IAM credential and present it for the runner beside it, so the jobs of that runner never read it",
+		Args:  cobra.MaximumNArgs(0),
+		RunE:  runBroker(ctx, &brokerArgs),
+	}
+	brokerCmd.Flags().BoolVar(&brokerArgs.Host, "host", false, "Broker for the runner of a host, which serves its owner's jobs for as long as it runs, instead of the one job of a pod")
+	rootCmd.AddCommand(brokerCmd)
 
 	// ./git-runner exec
 	rootCmd.AddCommand(loadExecCmd(ctx))

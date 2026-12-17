@@ -58,11 +58,11 @@ func forgeDoubleAt(t *testing.T, addr string) string {
 
 	app := zip.New(zip.Config{})
 	zip.Post(app, "/v1/runner/register", func(_ context.Context, in *forge.RegisterIn) (*forge.RegisterOut, error) {
-		if in.Token != "registration-secret" {
+		if in.Token != "Bearer iam-token" || in.UUID != "" {
 			return nil, zip.Errorf(401, "unregistered runner")
 		}
 		return &forge.RegisterOut{Runner: forge.Identity{
-			ID: 3, UUID: "3c921fce", Token: "runner-secret", Name: in.Name, Labels: in.Labels,
+			ID: 3, UUID: "3c921fce", Name: in.Name, Labels: in.Labels,
 		}}, nil
 	})
 	zip.Post(app, "/v1/runner/declare", func(_ context.Context, in *forge.DeclareIn) (*forge.DeclareOut, error) {
@@ -127,30 +127,32 @@ func forgeDoubleAt(t *testing.T, addr string) string {
 }
 
 func seen(c forge.Credential) error {
-	if c.UUID != "3c921fce" || c.Token != "runner-secret" {
+	if c.UUID != "3c921fce" || c.Token != "Bearer iam-token" {
 		return zip.Errorf(401, "unregistered runner")
 	}
 	return nil
 }
 
+// account is an owner whose token is whatever it is told.
+type account string
+
+func (a account) Token(context.Context) (string, error) { return string(a), nil }
+
 func TestForge(t *testing.T) {
 	address := forgeDouble(t)
 	ctx := context.Background()
 
-	// Registering has no credential to present: minting one is what it is for.
-	blank, err := New(address, forge.Credential{}, false, 5*time.Second)
+	// Registering presents the owner's bearer and no runner handle yet:
+	// the handle is what it is for.
+	blank, err := New(address, "", account("iam-token"), false, 5*time.Second)
 	require.NoError(t, err)
 	assert.Equal(t, address, blank.Address())
 
-	out, err := blank.Register(ctx, &forge.RegisterIn{
-		Name: "evo", Token: "registration-secret", Labels: []string{"self-hosted"},
-	})
+	out, err := blank.Register(ctx, &forge.RegisterIn{Name: "evo", Labels: []string{"self-hosted"}})
 	require.NoError(t, err)
 	assert.Equal(t, "3c921fce", out.Runner.UUID)
-	assert.Equal(t, "runner-secret", out.Runner.Token)
 
-	cred := forge.Credential{UUID: out.Runner.UUID, Token: out.Runner.Token}
-	f, err := New(address, cred, false, 5*time.Second)
+	f, err := New(address, out.Runner.UUID, account("iam-token"), false, 5*time.Second)
 	require.NoError(t, err)
 
 	t.Run("the credential is presented without a caller filling it in", func(t *testing.T) {
@@ -207,7 +209,7 @@ func TestForge(t *testing.T) {
 	})
 
 	t.Run("a refusal arrives as the status the forge chose", func(t *testing.T) {
-		wrong, err := New(address, forge.Credential{UUID: "3c921fce", Token: "stale"}, false, 5*time.Second)
+		wrong, err := New(address, "3c921fce", account("stale"), false, 5*time.Second)
 		require.NoError(t, err)
 		_, err = wrong.Task(ctx, &forge.TaskIn{})
 		require.Error(t, err)
@@ -220,7 +222,7 @@ func TestForge(t *testing.T) {
 
 func TestNewRefusesAnAddressItCannotDial(t *testing.T) {
 	for _, address := range []string{"", "git.hanzo.ai", "://nope"} {
-		_, err := New(address, forge.Credential{}, false, time.Second)
+		_, err := New(address, "", account("iam-token"), false, time.Second)
 		assert.Error(t, err, "address %q", address)
 	}
 }
@@ -259,7 +261,7 @@ func TestADeclareThatNeverLeftIsSentAgain(t *testing.T) {
 	addr := l.Addr().String()
 	require.NoError(t, l.Close()) // nothing listens: the first declare is refused at dial
 
-	f, err := New("http://"+addr, forge.Credential{UUID: "3c921fce", Token: "runner-secret"}, false, 5*time.Second)
+	f, err := New("http://"+addr, "3c921fce", account("iam-token"), false, 5*time.Second)
 	require.NoError(t, err)
 	type result struct {
 		out *forge.DeclareOut
@@ -283,7 +285,7 @@ func TestADeclareThatNeverLeftIsSentAgain(t *testing.T) {
 // sent again: the forge may have acted on it.
 func TestADeclareThatWasSentIsNotSentAgain(t *testing.T) {
 	t.Run("an answer", func(t *testing.T) {
-		f, err := New(forgeDouble(t), forge.Credential{UUID: "3c921fce", Token: "stale"}, false, 5*time.Second)
+		f, err := New(forgeDouble(t), "3c921fce", account("stale"), false, 5*time.Second)
 		require.NoError(t, err)
 		start := time.Now()
 		_, err = f.Declare(context.Background(), &forge.DeclareIn{Version: "1.2.3"})
@@ -307,7 +309,7 @@ func TestADeclareThatWasSentIsNotSentAgain(t *testing.T) {
 				go func() { _, _ = io.Copy(io.Discard, c) }() // reads the request, never answers
 			}
 		}()
-		f, err := New("http://"+l.Addr().String(), forge.Credential{UUID: "3c921fce", Token: "runner-secret"}, false, 300*time.Millisecond)
+		f, err := New("http://"+l.Addr().String(), "3c921fce", account("iam-token"), false, 300*time.Millisecond)
 		require.NoError(t, err)
 		start := time.Now()
 		_, err = f.Declare(context.Background(), &forge.DeclareIn{Version: "1.2.3"})

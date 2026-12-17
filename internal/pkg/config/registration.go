@@ -17,7 +17,6 @@ type Registration struct {
 	ID        int64    `json:"id"`
 	UUID      string   `json:"uuid"`
 	Name      string   `json:"name"`
-	Token     string   `json:"token"`
 	Address   string   `json:"address"`
 	Labels    []string `json:"labels"`
 	Ephemeral bool     `json:"ephemeral"`

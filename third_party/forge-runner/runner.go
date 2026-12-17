@@ -38,20 +38,26 @@ const (
 	Skipped   Result = "skipped"
 )
 
-// Credential is what a registered runner presents on every op but register.
+// Credential is what a runner presents on every op.
+//
+// The runner is its owner's, a person or an organization: its Token is the IAM
+// access token of the owner's runner credential, and the forge keeps no secret of
+// its own for it. UUID is the handle the forge gave this runner at registration; it
+// names which runner of the owner is calling and authenticates nothing by itself.
 //
 // It is embedded rather than repeated so it is declared once and serves both
 // faces of the same op. Over HTTP the two values arrive as headers, which is
 // what the `header:` tags say and what `json:"-"` makes the ONLY way to present
-// them: a body carrying a uuid and a token reaches the handler with both fields
-// empty. Over the call plane there are no headers, so they travel as ordinary
-// arguments in their own slots.
+// them: a body carrying them reaches the handler with both fields empty. The
+// token is the Authorization header, `Bearer <token>`, as every other client of
+// IAM sends one. Over the call plane there are no headers, so they travel as
+// ordinary arguments in their own slots, and the token is bare.
 type Credential struct {
 	// UUID is the handle the forge minted for this runner at registration.
+	// Empty on the register that mints it; a runner that registers again presents it.
 	UUID string `json:"-" header:"x-runner-uuid"`
-	// Token is the secret minted alongside that handle. It is presented on
-	// every call and is not readable back from anywhere.
-	Token string `json:"-" header:"x-runner-token"`
+	// Token is the IAM access token of the owner's runner credential.
+	Token string `json:"-" header:"authorization"`
 }
 
 // Pair is one name and the value under it, and it is how every set of named
@@ -63,16 +69,13 @@ type Pair struct {
 	Value string `json:"value"`
 }
 
-// Identity is what the forge knows about a runner. The token is minted at
-// registration and is the runner's credential for every later op.
+// Identity is what the forge knows about a runner. It holds no secret: the runner
+// is who IAM says its owner's credential is.
 type Identity struct {
 	// ID is the forge's own row id for this runner.
 	ID int64 `json:"id"`
 	// UUID is the handle the runner presents on every later op.
 	UUID string `json:"uuid"`
-	// Token is the secret that authenticates that handle. It is in cleartext
-	// here and nowhere else; the forge stores only a digest of it.
-	Token string `json:"token"`
 	// Name is what a person calls this runner in the forge's UI.
 	Name string `json:"name"`
 	// Version is the runner build the forge last heard from.
@@ -84,16 +87,17 @@ type Identity struct {
 	Ephemeral bool `json:"ephemeral"`
 }
 
-// RegisterIn trades a registration token for a runner identity. It is the one
-// input with no Credential, because a runner has none until this answers; the
-// token here is the REGISTRATION token, a different secret from the runner
-// token the reply carries.
+// RegisterIn makes the runner of the owner whose credential calls. Its Credential carries
+// the owner's runner token and no UUID, since registering is what mints one; a runner that
+// registers again under its name presents the UUID it was given, and no other call finds a
+// runner by its name.
 type RegisterIn struct {
-	// Name is what to call this runner. Required.
+	Credential
+	// Name is what to call this runner. Required. A runner is a person's or an
+	// organization's own and a name does not make it anybody else's: registering a
+	// name a runner of this credential already has is a conflict, except for a host's
+	// runner that presents its own handle (Credential.UUID).
 	Name string `json:"name"`
-	// Token is the REGISTRATION secret, a different secret from the runner
-	// token the reply carries. Required.
-	Token string `json:"token"`
 	// Version is the runner build asking to register.
 	Version string `json:"version"`
 	// Labels are what a workflow's `runs-on:` will select this runner by.
@@ -103,11 +107,19 @@ type RegisterIn struct {
 	// Capabilities are the optional protocol behaviours this runner
 	// understands, e.g. "cancelling".
 	Capabilities []string `json:"capabilities"`
+	// Job is the id of the one waiting job this runner is for. A runner that names
+	// one is ephemeral, is handed that job and no other, and is registered for no
+	// other job; a runner that names none serves every job of its owner.
+	Job int64 `json:"job"`
+	// Owner is the organization the runner is for, by its name here. A runner that
+	// names none is its credential's own person's; one that names a job is the owner
+	// of that job's repository, and a name that differs from it is refused.
+	Owner string `json:"owner"`
 }
 
-// RegisterOut carries the minted runner credential in cleartext, exactly once.
+// RegisterOut says which runner the call made or found.
 type RegisterOut struct {
-	// Runner is the minted identity, carrying the token in cleartext once.
+	// Runner is the identity, with the handle to present on every later op.
 	Runner Identity `json:"runner"`
 }
 
@@ -130,8 +142,7 @@ type DeclareIn struct {
 // understands, so a runner learns what the other side supports from the reply
 // body rather than from a header.
 type DeclareOut struct {
-	// Runner is the stored identity as the forge now holds it. Its Token is
-	// empty: the credential is minted once, by register.
+	// Runner is the stored identity as the forge now holds it.
 	Runner Identity `json:"runner"`
 	// Capabilities are what THIS FORGE understands, so a runner learns what the
 	// other side supports from the reply body rather than from a header.

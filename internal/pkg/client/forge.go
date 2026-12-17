@@ -29,22 +29,40 @@ import (
 // POST /v1/runner/<name> and zip derives the name both ends use from it.
 type Forge struct {
 	address string // as configured, and what a job is told its forge is
-	cred    forge.Credential
+	uuid    string // the handle the forge gave this runner; empty until it registers
+	tokens  Tokens // the owner's credential the runner runs with
 	conn    *zip.Conn
 	wire    *wire
 }
 
 var _ Client = (*Forge)(nil)
 
-// New returns a handle to the forge at address. cred is empty while
-// registering and is the minted runner credential ever after; wait bounds a
-// call, and insecure accepts a certificate this host does not trust.
-func New(address string, cred forge.Credential, insecure bool, wait time.Duration) (*Forge, error) {
-	conn, w, err := dial(address, insecure, wait)
+// New returns a handle to the forge at address. Every call carries the access
+// token tokens gives for it, and uuid, the handle the forge gave this runner when it
+// registered (empty while registering); wait bounds a call, and insecure accepts a
+// certificate this host does not trust.
+func New(address, uuid string, tokens Tokens, insecure bool, wait time.Duration) (*Forge, error) {
+	// A pod's runner reaches the forge through its broker, and tells its jobs the forge's own
+	// address: artifacts and the like are the job's to fetch, with the job's own token.
+	via := address
+	if b := BrokerFromEnv(); b != "" {
+		via = b
+	}
+	conn, w, err := dial(via, insecure, wait)
 	if err != nil {
 		return nil, err
 	}
-	return &Forge{address: address, cred: cred, conn: conn, wire: w}, nil
+	return &Forge{address: address, uuid: uuid, tokens: tokens, conn: conn, wire: w}, nil
+}
+
+// credential is what a call presents: the owner's bearer, and which of its runners is
+// calling.
+func (f *Forge) credential(ctx context.Context) (forge.Credential, error) {
+	token, err := f.tokens.Token(ctx)
+	if err != nil {
+		return forge.Credential{}, err
+	}
+	return forge.Credential{UUID: f.uuid, Token: "Bearer " + token}, nil
 }
 
 func (f *Forge) Address() string { return f.address }
@@ -161,6 +179,11 @@ func verify(insecure bool) *tls.Config {
 }
 
 func (f *Forge) Register(ctx context.Context, in *forge.RegisterIn) (*forge.RegisterOut, error) {
+	cred, err := f.credential(ctx)
+	if err != nil {
+		return nil, err
+	}
+	in.Credential = cred
 	return take(zip.Call[forge.RegisterIn, forge.RegisterOut](ctx, f.conn, "post_runner_register", in))
 }
 
@@ -177,7 +200,11 @@ const (
 // Declaring is idempotent, and an unsent declare was never seen; any answer the
 // forge gave, and any failure after the request was sent, is returned at once.
 func (f *Forge) Declare(ctx context.Context, in *forge.DeclareIn) (*forge.DeclareOut, error) {
-	in.Credential = f.cred
+	cred, err := f.credential(ctx)
+	if err != nil {
+		return nil, err
+	}
+	in.Credential = cred
 	const op = "post_runner_declare"
 	for try := 1; ; try++ {
 		out, err := take(zip.Call[forge.DeclareIn, forge.DeclareOut](ctx, f.conn, op, in))
@@ -195,17 +222,29 @@ func (f *Forge) Declare(ctx context.Context, in *forge.DeclareIn) (*forge.Declar
 }
 
 func (f *Forge) Task(ctx context.Context, in *forge.TaskIn) (*forge.TaskOut, error) {
-	in.Credential = f.cred
+	cred, err := f.credential(ctx)
+	if err != nil {
+		return nil, err
+	}
+	in.Credential = cred
 	return take(zip.Call[forge.TaskIn, forge.TaskOut](ctx, f.conn, "post_runner_task", in))
 }
 
 func (f *Forge) State(ctx context.Context, in *forge.StateIn) (*forge.StateOut, error) {
-	in.Credential = f.cred
+	cred, err := f.credential(ctx)
+	if err != nil {
+		return nil, err
+	}
+	in.Credential = cred
 	return take(zip.Call[forge.StateIn, forge.StateOut](ctx, f.conn, "post_runner_state", in))
 }
 
 func (f *Forge) Log(ctx context.Context, in *forge.LogIn) (*forge.LogOut, error) {
-	in.Credential = f.cred
+	cred, err := f.credential(ctx)
+	if err != nil {
+		return nil, err
+	}
+	in.Credential = cred
 	return take(zip.Call[forge.LogIn, forge.LogOut](ctx, f.conn, "post_runner_log", in))
 }
 
