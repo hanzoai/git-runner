@@ -6,8 +6,13 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net"
+	"os"
 	"reflect"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -16,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 	"github.com/zap-proto/zip"
 )
 
@@ -38,6 +44,16 @@ func TestOpNames(t *testing.T) {
 // app's op plane — so the exchange under test is a real encode, a real socket
 // and a real decode rather than a stand-in for one.
 func forgeDouble(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := l.Addr().String()
+	require.NoError(t, l.Close())
+	return forgeDoubleAt(t, addr)
+}
+
+// forgeDoubleAt is forgeDouble serving at addr.
+func forgeDoubleAt(t *testing.T, addr string) string {
 	t.Helper()
 
 	app := zip.New(zip.Config{})
@@ -87,11 +103,6 @@ func forgeDouble(t *testing.T) string {
 		// Echoed back, so the caller can prove a timestamp survived the wire.
 		return &forge.LogOut{Ack: in.Lines[0].Time}, nil
 	})
-
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := l.Addr().String()
-	require.NoError(t, l.Close())
 
 	stopped := make(chan error, 1)
 	go func() { stopped <- app.Listen("http://" + addr) }()
@@ -238,4 +249,92 @@ func TestOwn(t *testing.T) {
 	assert.Equal(t, "refs/heads/main", string(out.Task.Context.Event))
 	assert.Equal(t, "runner-secret", out.Task.Secrets[0].Value)
 	assert.Equal(t, "runner", out.Task.Needs[0].Job)
+}
+
+// A declare that never left this host — no name resolved, no connection made —
+// is sent again, 2 s later and longer each time; the forge never saw it.
+func TestADeclareThatNeverLeftIsSentAgain(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := l.Addr().String()
+	require.NoError(t, l.Close()) // nothing listens: the first declare is refused at dial
+
+	f, err := New("http://"+addr, forge.Credential{UUID: "3c921fce", Token: "runner-secret"}, false, 5*time.Second)
+	require.NoError(t, err)
+	type result struct {
+		out *forge.DeclareOut
+		err error
+	}
+	done := make(chan result, 1)
+	start := time.Now()
+	go func() {
+		out, err := f.Declare(context.Background(), &forge.DeclareIn{Version: "1.2.3"})
+		done <- result{out, err}
+	}()
+	time.Sleep(300 * time.Millisecond)
+	forgeDoubleAt(t, addr)
+	got := <-done
+	require.NoError(t, got.err)
+	assert.Equal(t, "3c921fce", got.out.Runner.UUID)
+	assert.GreaterOrEqual(t, time.Since(start), declareStep, "declared without waiting out a refused dial")
+}
+
+// A declare the forge answered, or one sent whose answer did not come, is not
+// sent again: the forge may have acted on it.
+func TestADeclareThatWasSentIsNotSentAgain(t *testing.T) {
+	t.Run("an answer", func(t *testing.T) {
+		f, err := New(forgeDouble(t), forge.Credential{UUID: "3c921fce", Token: "stale"}, false, 5*time.Second)
+		require.NoError(t, err)
+		start := time.Now()
+		_, err = f.Declare(context.Background(), &forge.DeclareIn{Version: "1.2.3"})
+		var fault *zip.HTTPError
+		require.ErrorAs(t, err, &fault)
+		assert.Equal(t, 401, fault.Status)
+		assert.Less(t, time.Since(start), declareStep)
+	})
+	t.Run("no answer after the request was sent", func(t *testing.T) {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = l.Close() })
+		var got atomic.Int32
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				got.Add(1)
+				go func() { _, _ = io.Copy(io.Discard, c) }() // reads the request, never answers
+			}
+		}()
+		f, err := New("http://"+l.Addr().String(), forge.Credential{UUID: "3c921fce", Token: "runner-secret"}, false, 300*time.Millisecond)
+		require.NoError(t, err)
+		start := time.Now()
+		_, err = f.Declare(context.Background(), &forge.DeclareIn{Version: "1.2.3"})
+		require.Error(t, err)
+		assert.Less(t, time.Since(start), declareStep, "a declare that was sent waited to be sent again")
+		assert.Equal(t, int32(1), got.Load())
+	})
+}
+
+// unsent is decided by the error's type, never its text.
+func TestUnsentIsTheErrorsType(t *testing.T) {
+	read := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	for _, c := range []struct {
+		err  error
+		want bool
+	}{
+		{&net.DNSError{Err: "i/o timeout", Name: "factory.hanzo.ai", IsTimeout: true}, true},
+		{&net.OpError{Op: "dial", Net: "tcp4", Err: &net.DNSError{Err: "no such host", Name: "factory.hanzo.ai"}}, true},
+		{fmt.Errorf("error when dialing 104.21.3.9:443: %w", &net.OpError{Op: "dial", Net: "tcp4", Err: syscall.EHOSTUNREACH}), true},
+		{fmt.Errorf("error when dialing 104.21.3.9:443: %w", fasthttp.ErrDialTimeout), true},
+		{fmt.Errorf("error when reading response headers: %w", read), false},
+		{&net.OpError{Op: "write", Net: "tcp", Err: syscall.ECONNRESET}, false},
+		{fasthttp.ErrTimeout, false},
+		{fasthttp.ErrConnectionClosed, false},
+		{errors.New("lookup factory.hanzo.ai: i/o timeout"), false}, // the words, without the type
+		{nil, false},
+	} {
+		assert.Equal(t, c.want, unsent(c.err), "%v", c.err)
+	}
 }

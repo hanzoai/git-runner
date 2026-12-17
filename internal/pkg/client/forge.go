@@ -10,13 +10,16 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	forge "github.com/hanzoai/git/modules/actions/runner"
 
+	log "github.com/sirupsen/logrus"
 	"github.com/valyala/fasthttp"
 	"github.com/zap-proto/zip"
 )
@@ -28,6 +31,7 @@ type Forge struct {
 	address string // as configured, and what a job is told its forge is
 	cred    forge.Credential
 	conn    *zip.Conn
+	wire    *wire
 }
 
 var _ Client = (*Forge)(nil)
@@ -36,11 +40,11 @@ var _ Client = (*Forge)(nil)
 // registering and is the minted runner credential ever after; wait bounds a
 // call, and insecure accepts a certificate this host does not trust.
 func New(address string, cred forge.Credential, insecure bool, wait time.Duration) (*Forge, error) {
-	conn, err := dial(address, insecure, wait)
+	conn, w, err := dial(address, insecure, wait)
 	if err != nil {
 		return nil, err
 	}
-	return &Forge{address: address, cred: cred, conn: conn}, nil
+	return &Forge{address: address, cred: cred, conn: conn, wire: w}, nil
 }
 
 func (f *Forge) Address() string { return f.address }
@@ -61,41 +65,81 @@ const scheme = "forge"
 // — a context deadline fails it before the first byte and never after — so a
 // forge that accepts a connection and then says nothing would hold the poll
 // loop for as long as it liked.
-func dial(address string, insecure bool, wait time.Duration) (*zip.Conn, error) {
+func dial(address string, insecure bool, wait time.Duration) (*zip.Conn, *wire, error) {
 	u, err := url.Parse(address)
 	if err != nil || u.Host == "" || u.Scheme == "" {
-		return nil, fmt.Errorf("forge address %q is not an absolute URL", address)
+		return nil, nil, fmt.Errorf("forge address %q is not an absolute URL", address)
 	}
 	secure := u.Scheme == "https"
+	var w *wire // zip.Dial dials the transport before it returns
 	zip.RegisterTransport(scheme, zip.Transport{Dial: func(addr string) zip.Client {
-		return schemed{&fasthttp.HostClient{
+		w = &wire{HostClient: &fasthttp.HostClient{
 			Addr:                   port(addr, secure),
 			IsTLS:                  secure,
 			TLSConfig:              verify(insecure),
 			DisablePathNormalizing: true,
 			ReadTimeout:            wait,
 			WriteTimeout:           wait,
-		}}
+		}, failed: map[string]error{}}
+		return w
 	}})
 	// Host only: the op plane answers at the root of the forge, and a dialer
 	// cannot use a path.
-	return zip.Dial(scheme + "://" + u.Host)
+	conn, err := zip.Dial(scheme + "://" + u.Host)
+	return conn, w, err
 }
 
-// schemed states the request's scheme as the client's own. zip addresses a call by
-// host and path and leaves the URI's scheme at fasthttp's default, http, and a
-// HostClient with IsTLS refuses a request whose scheme says otherwise ("can't
-// follow redirects to a different protocol") before it dials: an https forge was
-// unreachable.
-type schemed struct{ *fasthttp.HostClient }
+// wire is the HTTP client a forge is reached over. It states the request's
+// scheme as the client's own: zip addresses a call by host and path and leaves
+// the URI's scheme at fasthttp's default, http, and a HostClient with IsTLS
+// refuses a request whose scheme says otherwise ("can't follow redirects to a
+// different protocol") before it dials, so an https forge was unreachable. And
+// it keeps each op's last transport error as the transport gave it: zip.Call
+// reports one as text, and whether a call left this host (unsent) is read from
+// the error's type.
+type wire struct {
+	*fasthttp.HostClient
+	mu     sync.Mutex
+	failed map[string]error // by the op's path; nil once a call reached the forge
+}
 
-func (c schemed) Do(req *fasthttp.Request, resp *fasthttp.Response) error {
+func (c *wire) Do(req *fasthttp.Request, resp *fasthttp.Response) error {
 	if c.IsTLS {
 		req.URI().SetScheme("https")
 	} else {
 		req.URI().SetScheme("http")
 	}
-	return c.HostClient.Do(req, resp)
+	err := c.HostClient.Do(req, resp)
+	c.mu.Lock()
+	c.failed[string(req.URI().Path())] = err
+	c.mu.Unlock()
+	return err
+}
+
+// last is the transport error of op's last call, nil when it reached the forge.
+func (c *wire) last(op string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.failed[zip.CallPath+op]
+}
+
+// unsent reports whether err, a call's transport error, came before the request
+// left this host: the forge's name did not resolve, or no connection to it was
+// made. The forge saw nothing of such a call. A failure once the request was
+// written — a reply that did not come in time, a connection closed or reset
+// before the answer — is not unsent: the forge may have acted on it.
+func unsent(err error) bool {
+	var dns *net.DNSError
+	var op *net.OpError
+	switch {
+	case err == nil:
+		return false
+	case errors.As(err, &dns):
+		return true
+	case errors.As(err, &op):
+		return op.Op == "dial"
+	}
+	return errors.Is(err, fasthttp.ErrDialTimeout)
 }
 
 // port defaults the port a URL usually omits and a dialer never can.
@@ -120,9 +164,34 @@ func (f *Forge) Register(ctx context.Context, in *forge.RegisterIn) (*forge.Regi
 	return take(zip.Call[forge.RegisterIn, forge.RegisterOut](ctx, f.conn, "post_runner_register", in))
 }
 
+// declareTries is how many times Declare is sent when it never leaves this
+// host, declareStep how much longer each wait between is than the last: 2, 4,
+// 6, 8 and 10 s.
+const (
+	declareTries = 6
+	declareStep  = 2 * time.Second
+)
+
+// Declare is sent again when it never left this host (unsent): a pod's network
+// may not answer at its first moment, and a daemon that fails to declare exits.
+// Declaring is idempotent, and an unsent declare was never seen; any answer the
+// forge gave, and any failure after the request was sent, is returned at once.
 func (f *Forge) Declare(ctx context.Context, in *forge.DeclareIn) (*forge.DeclareOut, error) {
 	in.Credential = f.cred
-	return take(zip.Call[forge.DeclareIn, forge.DeclareOut](ctx, f.conn, "post_runner_declare", in))
+	const op = "post_runner_declare"
+	for try := 1; ; try++ {
+		out, err := take(zip.Call[forge.DeclareIn, forge.DeclareOut](ctx, f.conn, op, in))
+		if err == nil || try == declareTries || !unsent(f.wire.last(op)) {
+			return out, err
+		}
+		wait := time.Duration(try) * declareStep
+		log.WithError(err).Warnf("declare: the forge was not reached (try %d of %d); again in %s", try, declareTries, wait)
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(wait):
+		}
+	}
 }
 
 func (f *Forge) Task(ctx context.Context, in *forge.TaskIn) (*forge.TaskOut, error) {
