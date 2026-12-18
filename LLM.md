@@ -116,12 +116,16 @@ them carries an `/api` segment.
   protocol, one registration (forced ephemeral and for the job in `HANZO_RUNNER_JOB`, whatever
   the caller sends) and every other operation only with the handle that registration returned.
   A host's (`broker --host`) is a process of its own under a user of its own, the only one that
-  reads the credential file; it holds one runner, the host's, as it is: for `GIT_RUNNER_OWNER`,
+  reads the credential file: `client.HostAccountFromEnv` refuses to start unless the file is a plain
+  file, not a link, owned by the broker's user, with `mode&0o077 == 0` (`internal/pkg/custody`: the
+  opened file is the one checked), and checks again before each exchange, so a file made readable
+  later is not sent (a pod's `AccountFromEnv` reads a mounted secret as it is); it holds one runner, the host's, as it is: for `GIT_RUNNER_OWNER`,
   under the name `GIT_RUNNER_NAME` (the host's name when unset), with the labels of
   `GIT_RUNNER_LABELS` on every registration and declaration, one registration and no handle but
   that one. The handle is kept in `HANZO_RUNNER_BROKER_STATE` (required; a file in a directory of
   the broker user's alone, made at start), so a restarted broker still refuses a registration; with
-  the file empty it takes the first handle the forge accepts as the host's. The file and its
+  the file empty it forwards one registration and nothing else, and adopts no handle Factory
+  accepts. The file and its
   directory must be owned by the broker's user, plain (a link is refused), with no write for group
   or other, or the broker does not start; the file is written through a new temporary file
   (`O_EXCL|O_NOFOLLOW`) and renamed. The name is forced like the owner and the labels, so a step

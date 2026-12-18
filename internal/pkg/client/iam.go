@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hanzoai/git-runner/internal/pkg/custody"
 )
 
 // Tokens gives the IAM access token a runner presents, fresh for the moment of the
@@ -37,6 +39,7 @@ type Account struct {
 	issuer    string
 	assertion string // the file the owner's runner credential is in
 	audience  string
+	private   bool // the file is its reader's alone: a host's broker, whose steps run as another user
 	http      *http.Client
 
 	mu      sync.Mutex
@@ -48,11 +51,20 @@ type Account struct {
 // AccountFromEnv reads the credential from HANZO_IAM_ISSUER and HANZO_IAM_ASSERTION (the
 // file it is in), and the audience the token is asked for from HANZO_IAM_AUDIENCE: the
 // forge's own client id, hanzo-git, when unset.
-func AccountFromEnv() (*Account, error) {
+func AccountFromEnv() (*Account, error) { return accountFromEnv(false) }
+
+// HostAccountFromEnv is AccountFromEnv for a host's broker, whose steps run as the runner's user and
+// must not read the credential: the file must be a plain file, not a link, owned by the user that reads
+// it, with no permission for group or other. That is checked now, so a broker whose credential others can
+// read does not start, and again at each exchange, so a file that is made readable later is not sent.
+func HostAccountFromEnv() (*Account, error) { return accountFromEnv(true) }
+
+func accountFromEnv(private bool) (*Account, error) {
 	a := &Account{
 		issuer:    strings.TrimRight(os.Getenv("HANZO_IAM_ISSUER"), "/"),
 		assertion: os.Getenv("HANZO_IAM_ASSERTION"),
 		audience:  os.Getenv("HANZO_IAM_AUDIENCE"),
+		private:   private,
 		http:      &http.Client{Timeout: 10 * time.Second},
 	}
 	if a.audience == "" {
@@ -63,7 +75,25 @@ func AccountFromEnv() (*Account, error) {
 			return nil, fmt.Errorf("%s is not set: the runner signs in with its owner's Hanzo IAM runner credential", name)
 		}
 	}
+	if private {
+		if _, err := a.credential(); err != nil {
+			return nil, err
+		}
+	}
 	return a, nil
+}
+
+// credential is what the file holds, read as its owner and no one else when the account is private.
+func (a *Account) credential() ([]byte, error) {
+	if !a.private {
+		return os.ReadFile(a.assertion)
+	}
+	f, err := custody.Open(a.assertion)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, 1<<20))
 }
 
 // Token is the owner's access token, asked for again a minute before it expires.
@@ -77,7 +107,7 @@ func (a *Account) Token(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	raw, err := os.ReadFile(a.assertion)
+	raw, err := a.credential()
 	if err != nil {
 		return "", fmt.Errorf("read the runner credential: %w", err)
 	}

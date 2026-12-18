@@ -39,7 +39,12 @@ type brokerArgs struct {
 // runner's handle across a restart.
 func runBroker(ctx context.Context, args *brokerArgs) func(*cobra.Command, []string) error {
 	return func(*cobra.Command, []string) error {
-		account, err := client.AccountFromEnv()
+		// A host's steps run as the runner's user, so the credential file is the broker's user's alone.
+		accountFromEnv := client.AccountFromEnv
+		if args.Host {
+			accountFromEnv = client.HostAccountFromEnv
+		}
+		account, err := accountFromEnv()
 		if err != nil {
 			return err
 		}

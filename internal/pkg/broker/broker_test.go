@@ -243,24 +243,26 @@ func TestAStepOnAHostCannotMakeARunnerOfItsOwn(t *testing.T) {
 	assert.Equal(t, "1", declared.body["version"])
 }
 
-// A HOST'S BROKER MAY HAVE RESTARTED after its runner registered, and then the first handle the forge accepts is the
-// host's and the only one it forwards from then on. A handle the forge refuses is not kept.
-func TestAHostBrokerThatRestartedPinsTheFirstHandleTheForgeAccepts(t *testing.T) {
+// A HOST'S BROKER WITH NO HANDLE YET has no runner to forward for. Whatever handle a caller presents, nothing but the one
+// registration reaches Factory, and a handle Factory would accept is not adopted: only the registration it forwards
+// pins one.
+func TestAHostBrokerWithNoHandleForwardsOnlyItsRegistration(t *testing.T) {
 	f := newForge(t)
-	b, err := NewHost(f.URL, token("iam-access"), "acme", "host", []string{"ubuntu-latest"}, state(t))
+	kept := state(t)
+	b, err := NewHost(f.URL, token("iam-access"), "acme", "host", []string{"ubuntu-latest"}, kept)
 	require.NoError(t, err)
 
-	assert.Equal(t, http.StatusForbidden, post(t, b, "/v1/runner/task", "", `{}`).Code, "no handle named")
+	for _, handle := range []string{"", "guess", "handle-1"} {
+		for _, op := range []string{"declare", "task", "state", "log"} {
+			assert.Equal(t, http.StatusForbidden, post(t, b, "/v1/runner/"+op, handle, `{}`).Code, op+" with "+handle)
+		}
+	}
+	assert.Empty(t, f.seen(), "nothing reached Factory")
+	raw, err := os.ReadFile(kept)
+	require.NoError(t, err)
+	assert.Equal(t, "\n", string(raw), "no handle is kept")
 
-	f.mu.Lock()
-	f.deny = true
-	f.mu.Unlock()
-	assert.Equal(t, http.StatusForbidden, post(t, b, "/v1/runner/task", "guess", `{}`).Code)
-	f.mu.Lock()
-	f.deny = false
-	f.mu.Unlock()
-
-	assert.Equal(t, http.StatusOK, post(t, b, "/v1/runner/task", "handle-1", `{}`).Code)
+	assert.Equal(t, http.StatusOK, post(t, b, "/v1/runner/register", "", `{"name":"evil"}`).Code)
 	assert.Equal(t, http.StatusForbidden, post(t, b, "/v1/runner/task", "step-made", `{}`).Code)
 	assert.Equal(t, http.StatusForbidden, post(t, b, "/v1/runner/register", "", `{"name":"evil"}`).Code, "its runner is made")
 	assert.Equal(t, http.StatusOK, post(t, b, "/v1/runner/task", "handle-1", `{}`).Code)
@@ -421,15 +423,16 @@ func TestAHostBrokerThatRestartedRegistersNoRunnerByName(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, post(t, restarted, "/v1/runner/register", "", fmt.Sprintf(`{"name":%q,"labels":["deploy"]}`, name)).Code, name)
 	}
 	assert.Equal(t, http.StatusForbidden, post(t, restarted, "/v1/runner/task", second, `{}`).Code, "the other host's handle is not this host's")
-	assert.Equal(t, calls, f.calls, "nothing reached the forge")
+	assert.Equal(t, calls, f.calls, "nothing reached Factory")
 	assert.Equal(t, []any{"ubuntu-latest"}, f.labelsOf("git-runner-2"), "the other host's labels")
 	assert.Equal(t, http.StatusOK, post(t, restarted, "/v1/runner/task", first, `{}`).Code, "the host's own runner goes on")
 }
 
-// A HOST WHOSE FILE IS GONE is no way in either. The forge refuses a name that is presented without its runner's handle,
-// and the broker presents none: a registration that is forwarded changes nothing and is not spent; the host's own handle
-// is then the first the forge accepts, and it is kept.
-func TestAHostBrokerWithNoFileCannotTakeARunnerByName(t *testing.T) {
+// A HOST WHOSE FILE IS GONE is no way in. Factory refuses a name that is presented without its runner's handle, and the
+// broker presents none: a registration that is forwarded changes nothing and is not spent. A runner Factory knows is not
+// adopted, whoever names it, the host's own handle included: the host's runner is made again, after Factory has
+// deleted the old one.
+func TestAHostBrokerWithNoFileAdoptsNoRunner(t *testing.T) {
 	f := newNamedForge(t)
 	second := registered(t, mustHost(t, f.URL, "git-runner-2", state(t)), "git-runner-2")
 	kept := state(t)
@@ -437,34 +440,33 @@ func TestAHostBrokerWithNoFileCannotTakeARunnerByName(t *testing.T) {
 	require.NoError(t, os.Remove(kept))
 
 	b := mustHost(t, f.URL, "git-runner-1", kept)
+	calls := f.calls
+	for _, handle := range []string{"guessed", first, second} {
+		assert.Equal(t, http.StatusForbidden, post(t, b, "/v1/runner/task", handle, `{}`).Code, handle)
+	}
+	assert.Equal(t, calls, f.calls, "nothing reached Factory")
+	raw, err := os.ReadFile(kept)
+	require.NoError(t, err)
+	assert.Equal(t, "\n", string(raw), "no handle is kept")
+
 	assert.Equal(t, http.StatusConflict, post(t, b, "/v1/runner/register", "git-runner-2-handle", `{"name":"git-runner-2","labels":["deploy"]}`).Code)
 	assert.Equal(t, http.StatusConflict, post(t, b, "/v1/runner/register", second, `{"name":"git-runner-2","labels":["deploy"]}`).Code, "a handle sent with a registration is not forwarded")
 	assert.Equal(t, []any{"ubuntu-latest"}, f.labelsOf("git-runner-2"), "the other host's labels")
-	assert.Equal(t, http.StatusUnauthorized, post(t, b, "/v1/runner/task", "guessed", `{}`).Code, "a handle the forge does not know is not kept")
-
-	assert.Equal(t, http.StatusOK, post(t, b, "/v1/runner/task", first, `{}`).Code)
-	raw, err := os.ReadFile(kept)
-	require.NoError(t, err)
-	assert.Equal(t, first+"\n", string(raw))
-	assert.Equal(t, http.StatusForbidden, post(t, b, "/v1/runner/register", "", `{"name":"git-runner-2"}`).Code)
-	assert.Equal(t, http.StatusForbidden, post(t, b, "/v1/runner/task", second, `{}`).Code)
+	assert.Equal(t, http.StatusForbidden, post(t, b, "/v1/runner/task", first, `{}`).Code, "Factory's runner of the host's name is still no one's here")
 }
 
 // A HOST WHOSE FILE IS EMPTY OR GONE registers only the host's own name. A step that gets in before the daemon's first
 // call asks for a runner of a name of its own and is given the host's name instead: the forge refuses it while the host's
-// runner exists, and the host's handle is the one that is kept, not the step's.
+// runner exists, and no handle is adopted for it.
 func TestAHostBrokerWithNoFileRegistersOnlyTheHostsName(t *testing.T) {
 	f := newNamedForge(t)
 	kept := state(t)
-	first := registered(t, mustHost(t, f.URL, "git-runner-1", kept), "git-runner-1")
+	_ = registered(t, mustHost(t, f.URL, "git-runner-1", kept), "git-runner-1")
 	require.NoError(t, os.Remove(kept))
 
 	b := mustHost(t, f.URL, "git-runner-1", kept)
 	assert.Equal(t, http.StatusConflict, post(t, b, "/v1/runner/register", "", `{"name":"step-made"}`).Code, "the host's name is held: nothing is made")
 	assert.NotContains(t, f.names(), "step-made")
-	assert.Equal(t, http.StatusOK, post(t, b, "/v1/runner/task", first, `{}`).Code, "the daemon is not locked out")
-	again := mustHost(t, f.URL, "git-runner-1", kept)
-	assert.Equal(t, http.StatusOK, post(t, again, "/v1/runner/task", first, `{}`).Code, "and stays in across a restart")
 
 	// no runner of the host's name yet: the registration is the host's, under the host's name, whatever it asked for
 	fresh := newNamedForge(t)

@@ -19,15 +19,17 @@
 // It cannot register another runner, so it cannot be handed another job.
 //
 // A host serves job after job for its owner, so its broker (NewHost) is a separate process under
-// a user of its own, with the credential file readable by that user alone. The steps of a job run as
+// a user of its own, with the credential file readable by that user alone (client.HostAccountFromEnv
+// refuses any other, at start and at each exchange). The steps of a job run as
 // the runner's user: they read no credential, but whatever the runner can ask of this process, they can
 // ask too, and no socket or file mode keeps out a process of the same user. So a host's broker holds
 // one runner, the host's own, and nothing a step sends can make another:
 //
 //   - one registration, for the owner the host is for, under the name the host was started with, not
 //     ephemeral; any later registration is refused, and the broker's handle is kept in a file of its
-//     own user's, so a broker that restarted still holds it and refuses (a host whose file is empty
-//     takes the first handle the forge accepts as the host's);
+//     own user's, so a broker that restarted still holds it and refuses; a host whose file is empty
+//     has no runner yet, and forwards its one registration and nothing else, whatever handle a caller
+//     presents;
 //   - every other operation only with that handle;
 //   - the labels the broker was started with, on every registration and declaration.
 //
@@ -57,6 +59,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hanzoai/git-runner/internal/pkg/custody"
 )
 
 // Tokens gives the IAM access token the broker presents, fresh for the moment of the call.
@@ -165,7 +169,7 @@ func trusted(path string, dir bool) error {
 	if dir != info.IsDir() || (!dir && !info.Mode().IsRegular()) {
 		return fmt.Errorf("%s is not a plain %s", path, map[bool]string{true: "directory", false: "file"}[dir])
 	}
-	if !ownedByMe(info) {
+	if !custody.Owned(info) {
 		return fmt.Errorf("%s is not owned by the broker's user", path)
 	}
 	if info.Mode().Perm()&0o022 != 0 {
@@ -185,7 +189,7 @@ func (b *Broker) keep(uuid string) error {
 	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|noFollow, 0o600)
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|custody.NoFollow, 0o600)
 	if err != nil {
 		return err
 	}
@@ -243,22 +247,6 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	b.mu.Lock()
-	if b.uuid == "" && b.host() {
-		// A host's broker restarted after its runner registered, and the handle is the runner's:
-		// the first one the forge accepts for the owner is the host's, and the only one this process
-		// forwards from then on. Held under the lock so two cannot both be first.
-		resp, payload, err := b.call(r.Context(), op, body, presented)
-		if err == nil && resp.StatusCode == http.StatusOK && handle.MatchString(presented) {
-			err = b.pin(presented)
-		}
-		b.mu.Unlock()
-		if err != nil {
-			http.Error(w, "forge unreachable or its runner not kept", http.StatusBadGateway)
-			return
-		}
-		answer(w, resp, payload)
-		return
-	}
 	uuid := b.uuid
 	b.mu.Unlock()
 	if uuid == "" || presented != uuid {
