@@ -4,4 +4,4 @@
 // which is the whole point: a client gets the types and none of the server.
 module github.com/hanzoai/git/modules/actions/runner
 
-go 1.26
+go 1.27.1
