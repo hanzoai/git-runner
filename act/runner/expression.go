@@ -471,7 +471,6 @@ func rewriteSubExpression(ctx context.Context, in string, forceFormat bool) (str
 	return out, nil
 }
 
-
 // truthy renders a workflow input to the bool its `type: boolean` declares.
 //
 // The value reaches us as an `any`, and what it holds depends on how the
