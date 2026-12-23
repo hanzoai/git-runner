@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"sync/atomic"
@@ -18,6 +20,7 @@ import (
 	"unsafe"
 
 	forge "github.com/hanzoai/git/modules/actions/runner"
+	"github.com/hanzoai/git-runner/internal/pkg/broker"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -57,7 +60,7 @@ func forgeDoubleAt(t *testing.T, addr string) string {
 	t.Helper()
 
 	app := zip.New(zip.Config{})
-	zip.Post(app, "/v1/runner/register", func(_ context.Context, in *forge.RegisterIn) (*forge.RegisterOut, error) {
+	app.Post("/v1/runner/register", func(_ context.Context, in *forge.RegisterIn) (*forge.RegisterOut, error) {
 		if in.Token != "Bearer iam-token" || in.UUID != "" {
 			return nil, zip.Errorf(401, "unregistered runner")
 		}
@@ -65,13 +68,13 @@ func forgeDoubleAt(t *testing.T, addr string) string {
 			ID: 3, UUID: "3c921fce", Name: in.Name, Labels: in.Labels,
 		}}, nil
 	})
-	zip.Post(app, "/v1/runner/declare", func(_ context.Context, in *forge.DeclareIn) (*forge.DeclareOut, error) {
+	app.Post("/v1/runner/declare", func(_ context.Context, in *forge.DeclareIn) (*forge.DeclareOut, error) {
 		if err := seen(in.Credential); err != nil {
 			return nil, err
 		}
 		return &forge.DeclareOut{Runner: forge.Identity{UUID: in.UUID, Version: in.Version, Labels: in.Labels}}, nil
 	})
-	zip.Post(app, "/v1/runner/task", func(_ context.Context, in *forge.TaskIn) (*forge.TaskOut, error) {
+	app.Post("/v1/runner/task", func(_ context.Context, in *forge.TaskIn) (*forge.TaskOut, error) {
 		if err := seen(in.Credential); err != nil {
 			return nil, err
 		}
@@ -86,7 +89,7 @@ func forgeDoubleAt(t *testing.T, addr string) string {
 			Needs:    []forge.Need{{Job: "build", Result: forge.Success, Outputs: []forge.Pair{{Name: "o", Value: "v"}}}},
 		}}, nil
 	})
-	zip.Post(app, "/v1/runner/state", func(_ context.Context, in *forge.StateIn) (*forge.StateOut, error) {
+	app.Post("/v1/runner/state", func(_ context.Context, in *forge.StateIn) (*forge.StateOut, error) {
 		if err := seen(in.Credential); err != nil {
 			return nil, err
 		}
@@ -96,7 +99,7 @@ func forgeDoubleAt(t *testing.T, addr string) string {
 		}
 		return &forge.StateOut{State: in.State, Stored: stored}, nil
 	})
-	zip.Post(app, "/v1/runner/log", func(_ context.Context, in *forge.LogIn) (*forge.LogOut, error) {
+	app.Post("/v1/runner/log", func(_ context.Context, in *forge.LogIn) (*forge.LogOut, error) {
 		if err := seen(in.Credential); err != nil {
 			return nil, err
 		}
@@ -339,4 +342,117 @@ func TestUnsentIsTheErrorsType(t *testing.T) {
 	} {
 		assert.Equal(t, c.want, unsent(c.err), "%v", c.err)
 	}
+}
+
+// TestForgeViaBroker exercises all five runner operations end-to-end through the
+// HTTP JSON broker sidecar (POST /v1/runner/<op> + x-runner-uuid), proving the
+// client speaks the exact wire format the broker serves.
+func TestForgeViaBroker(t *testing.T) {
+	upstream := forgeDouble(t)
+	b, err := broker.New(upstream, account("iam-token"), 17)
+	require.NoError(t, err)
+	srv := httptest.NewServer(b)
+	t.Cleanup(srv.Close)
+
+	t.Setenv("HANZO_RUNNER_BROKER", srv.URL)
+	ctx := context.Background()
+
+	blank, err := New(upstream, "", Brokered{}, false, 5*time.Second)
+	require.NoError(t, err)
+	assert.Equal(t, upstream, blank.Address(), "jobs still learn the real Factory address, not the loopback broker")
+
+	reg, err := blank.Register(ctx, &forge.RegisterIn{Name: "pod-runner", Labels: []string{"linux-amd64"}})
+	require.NoError(t, err)
+	assert.Equal(t, "3c921fce", reg.Runner.UUID)
+
+	f, err := New(upstream, reg.Runner.UUID, Brokered{}, false, 5*time.Second)
+	require.NoError(t, err)
+
+	decl, err := f.Declare(ctx, &forge.DeclareIn{Version: "9.2.2", Labels: []string{"linux-amd64"}})
+	require.NoError(t, err)
+	assert.Equal(t, "3c921fce", decl.Runner.UUID)
+	assert.Equal(t, "9.2.2", decl.Runner.Version)
+
+	got, err := f.Task(ctx, &forge.TaskIn{Queue: 42})
+	require.NoError(t, err)
+	require.NotNil(t, got.Task)
+	assert.Equal(t, int64(17), got.Task.ID)
+	assert.Equal(t, "hanzoai/git", got.Task.Context.Repository)
+
+	empty, err := f.Task(ctx, &forge.TaskIn{Queue: 41})
+	require.NoError(t, err)
+	assert.Nil(t, empty.Task)
+	assert.Equal(t, int64(41), empty.Queue)
+
+	started := time.Now().UnixNano()
+	st, err := f.State(ctx, &forge.StateIn{
+		State:   forge.State{ID: 17, Result: forge.Success, Started: started},
+		Outputs: []forge.Pair{{Name: "digest", Value: "sha256:abc"}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, forge.Success, st.State.Result)
+	assert.Equal(t, started, st.State.Started)
+	assert.Equal(t, []string{"digest"}, st.Stored)
+
+	at := time.Date(2026, 12, 23, 2, 0, 0, 123456789, time.UTC).UnixNano()
+	logged, err := f.Log(ctx, &forge.LogIn{Task: 17, Lines: []forge.Line{{Time: at, Content: "ok"}}, Last: true})
+	require.NoError(t, err)
+	assert.Equal(t, at, logged.Ack)
+
+	// A mismatched handle is refused by the broker with 403 as a *zip.HTTPError.
+	wrong, err := New(upstream, "wrong-uuid", Brokered{}, false, 5*time.Second)
+	require.NoError(t, err)
+	_, err = wrong.Task(ctx, &forge.TaskIn{})
+	var fault *zip.HTTPError
+	require.ErrorAs(t, err, &fault)
+	assert.Equal(t, http.StatusForbidden, fault.Status)
+}
+
+func TestForgeViaBrokerRejectsInvalidBrokerURL(t *testing.T) {
+	for _, bad := range []string{"127.0.0.1:8099", "ftp://127.0.0.1:8099", "://nope"} {
+		t.Setenv("HANZO_RUNNER_BROKER", bad)
+		_, err := New("https://factory.hanzo.ai", "", Brokered{}, false, time.Second)
+		assert.Error(t, err, "broker %q", bad)
+	}
+}
+
+func TestForgeViaBrokerDeclareRetriesDialFailure(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := l.Addr().String()
+	require.NoError(t, l.Close()) // closed: first declare fails at dial
+
+	t.Setenv("HANZO_RUNNER_BROKER", "http://"+addr)
+	f, err := New("https://factory.hanzo.ai", "3c921fce", Brokered{}, false, 5*time.Second)
+	require.NoError(t, err)
+
+	type result struct {
+		out *forge.DeclareOut
+		err error
+	}
+	done := make(chan result, 1)
+	start := time.Now()
+	go func() {
+		out, err := f.Declare(context.Background(), &forge.DeclareIn{Version: "9.2.2"})
+		done <- result{out, err}
+	}()
+	time.Sleep(300 * time.Millisecond)
+
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/runner/declare" || r.Header.Get("x-runner-uuid") != "3c921fce" {
+			http.Error(w, "bad", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"runner":{"uuid":"3c921fce","version":"9.2.2"}}`))
+	})}
+	ln, err := net.Listen("tcp", addr)
+	require.NoError(t, err)
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	got := <-done
+	require.NoError(t, got.err)
+	assert.Equal(t, "3c921fce", got.out.Runner.UUID)
+	assert.GreaterOrEqual(t, time.Since(start), declareStep)
 }

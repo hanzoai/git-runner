@@ -8,9 +8,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"reflect"
 	"strings"
@@ -24,35 +27,88 @@ import (
 	"zap-proto.io/zip"
 )
 
-// Forge is a live handle to one forge. Every operation is a zip.Call addressed
-// by the op's name, so the runner never spells a URL: the forge registers
-// POST /v1/runner/<name> and zip derives the name both ends use from it.
+// Forge is a live handle to one Factory instance. Direct calls use zip.Call
+// addressed by the op's name; calls through HANZO_RUNNER_BROKER use HTTP JSON
+// at POST /v1/runner/<op>, which is what the pod/host broker sidecar serves.
 type Forge struct {
-	address string // as configured, and what a job is told its forge is
-	uuid    string // the handle the forge gave this runner; empty until it registers
-	tokens  Tokens // the owner's credential the runner runs with
-	conn    *zip.Conn
-	wire    *wire
+	address    string // as configured, and what a job is told its Factory address is
+	uuid       string // the handle Factory gave this runner; empty until it registers
+	tokens     Tokens // the owner's credential the runner runs with
+	broker     string // non-empty when reaching Factory through HANZO_RUNNER_BROKER (/v1/runner/<op> JSON)
+	brokerHTTP *http.Client
+	conn       *zip.Conn
+	wire       *wire
 }
 
 var _ Client = (*Forge)(nil)
 
-// New returns a handle to the forge at address. Every call carries the access
-// token tokens gives for it, and uuid, the handle the forge gave this runner when it
+// New returns a handle to Factory at address. Every call carries the access
+// token tokens gives for it, and uuid, the handle Factory gave this runner when it
 // registered (empty while registering); wait bounds a call, and insecure accepts a
 // certificate this host does not trust.
 func New(address, uuid string, tokens Tokens, insecure bool, wait time.Duration) (*Forge, error) {
-	// A pod's runner reaches the forge through its broker, and tells its jobs the forge's own
-	// address: artifacts and the like are the job's to fetch, with the job's own token.
-	via := address
+	// A pod's runner reaches Factory through its broker (HTTP JSON at /v1/runner/<op>),
+	// and tells its jobs Factory's own address: artifacts and the like are the job's to
+	// fetch, with the job's own token.
 	if b := BrokerFromEnv(); b != "" {
-		via = b
+		u, err := url.Parse(b)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return nil, fmt.Errorf("broker address %q is not an absolute URL", b)
+		}
+		return &Forge{
+			address:    address,
+			uuid:       uuid,
+			tokens:     tokens,
+			broker:     strings.TrimRight(b, "/"),
+			brokerHTTP: &http.Client{Timeout: wait},
+		}, nil
 	}
-	conn, w, err := dial(via, insecure, wait)
+	conn, w, err := dial(address, insecure, wait)
 	if err != nil {
 		return nil, err
 	}
 	return &Forge{address: address, uuid: uuid, tokens: tokens, conn: conn, wire: w}, nil
+}
+
+func callBroker[In, Out any](ctx context.Context, f *Forge, op string, in *In) (*Out, error) {
+	payload, err := json.Marshal(in)
+	if err != nil {
+		return nil, fmt.Errorf("broker encode %s: %w", op, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.broker+"/v1/runner/"+op, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if f.uuid != "" {
+		req.Header.Set("x-runner-uuid", f.uuid)
+	}
+	resp, err := f.brokerHTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusNoContent {
+		return new(Out), nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		msg := strings.TrimSpace(string(body))
+		if msg == "" {
+			msg = http.StatusText(resp.StatusCode)
+		}
+		return nil, zip.Errorf(resp.StatusCode, "broker %s: %s", op, msg)
+	}
+	out := new(Out)
+	if len(body) > 0 {
+		if err := json.Unmarshal(body, out); err != nil {
+			return nil, fmt.Errorf("broker decode %s: %w", op, err)
+		}
+	}
+	return out, nil
 }
 
 // credential is what a call presents: the owner's bearer, and which of its runners is
@@ -179,6 +235,9 @@ func verify(insecure bool) *tls.Config {
 }
 
 func (f *Forge) Register(ctx context.Context, in *forge.RegisterIn) (*forge.RegisterOut, error) {
+	if f.broker != "" {
+		return callBroker[forge.RegisterIn, forge.RegisterOut](ctx, f, "register", in)
+	}
 	cred, err := f.credential(ctx)
 	if err != nil {
 		return nil, err
@@ -197,9 +256,24 @@ const (
 
 // Declare is sent again when it never left this host (unsent): a pod's network
 // may not answer at its first moment, and a daemon that fails to declare exits.
-// Declaring is idempotent, and an unsent declare was never seen; any answer the
-// forge gave, and any failure after the request was sent, is returned at once.
+// Declaring is idempotent, and an unsent declare was never seen; any answer
+// Factory gave, and any failure after the request was sent, is returned at once.
 func (f *Forge) Declare(ctx context.Context, in *forge.DeclareIn) (*forge.DeclareOut, error) {
+	if f.broker != "" {
+		for try := 1; ; try++ {
+			out, err := callBroker[forge.DeclareIn, forge.DeclareOut](ctx, f, "declare", in)
+			if err == nil || try == declareTries || !unsent(err) {
+				return out, err
+			}
+			wait := time.Duration(try) * declareStep
+			log.WithError(err).Warnf("declare: broker was not reached (try %d of %d); again in %s", try, declareTries, wait)
+			select {
+			case <-ctx.Done():
+				return nil, err
+			case <-time.After(wait):
+			}
+		}
+	}
 	cred, err := f.credential(ctx)
 	if err != nil {
 		return nil, err
@@ -222,6 +296,9 @@ func (f *Forge) Declare(ctx context.Context, in *forge.DeclareIn) (*forge.Declar
 }
 
 func (f *Forge) Task(ctx context.Context, in *forge.TaskIn) (*forge.TaskOut, error) {
+	if f.broker != "" {
+		return callBroker[forge.TaskIn, forge.TaskOut](ctx, f, "task", in)
+	}
 	cred, err := f.credential(ctx)
 	if err != nil {
 		return nil, err
@@ -231,6 +308,9 @@ func (f *Forge) Task(ctx context.Context, in *forge.TaskIn) (*forge.TaskOut, err
 }
 
 func (f *Forge) State(ctx context.Context, in *forge.StateIn) (*forge.StateOut, error) {
+	if f.broker != "" {
+		return callBroker[forge.StateIn, forge.StateOut](ctx, f, "state", in)
+	}
 	cred, err := f.credential(ctx)
 	if err != nil {
 		return nil, err
@@ -240,6 +320,9 @@ func (f *Forge) State(ctx context.Context, in *forge.StateIn) (*forge.StateOut, 
 }
 
 func (f *Forge) Log(ctx context.Context, in *forge.LogIn) (*forge.LogOut, error) {
+	if f.broker != "" {
+		return callBroker[forge.LogIn, forge.LogOut](ctx, f, "log", in)
+	}
 	cred, err := f.credential(ctx)
 	if err != nil {
 		return nil, err
